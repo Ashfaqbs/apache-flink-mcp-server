@@ -31,15 +31,38 @@ mcp = FastMCP("Apache Flink MCP Server")
 CONNECTIONS: Dict[str, Dict[str, Any]] = {}
 
 
-def check_initialized(connection: str = "default"):
-    """Helper to verify the named Flink connection is initialized."""
+def check_initialized(connection: Optional[str] = None):
+    """Resolve and verify a named Flink connection.
+
+    If `connection` is omitted, resolves to "default" only when it is the
+    sole registered connection (or the only one registered at all); if other
+    named connections also exist, refuses rather than silently guessing which
+    cluster the caller meant.
+
+    Returns (resolved_connection_name, is_initialized, error_message).
+    """
+    if connection is None:
+        if not CONNECTIONS:
+            return None, False, (
+                "Flink connection not initialized. "
+                "Please call initialize_flink_connection first."
+            )
+        if len(CONNECTIONS) > 1:
+            names = ", ".join(sorted(CONNECTIONS))
+            return None, False, (
+                f"Ambiguous target: no connection specified, but multiple Flink "
+                f"connections are registered ({names}). Pass connection=<name> "
+                f"to pick one."
+            )
+        connection = next(iter(CONNECTIONS))
+
     conn = CONNECTIONS.get(connection)
     if not conn or not conn.get("initialized"):
-        return False, (
+        return connection, False, (
             f"Flink connection '{connection}' not initialized. "
             f"Please call initialize_flink_connection first."
         )
-    return True, None
+    return connection, True, None
 
 
 @mcp.tool()
@@ -96,14 +119,17 @@ async def get_connection_status(connection: Optional[str] = None) -> str:
 
 
 @mcp.tool()
-async def get_cluster_info(connection: str = "default") -> str:
+async def get_cluster_info(connection: Optional[str] = None) -> str:
     """Fetch an overview of the Flink cluster: jobs, slots, taskmanagers.
 
     Args:
         connection: Name of the registered Flink connection to use (see
-                    initialize_flink_connection). Defaults to "default".
+                    initialize_flink_connection). If omitted, resolves to
+                    "default" only when it's the sole registered connection;
+                    if other named connections also exist, the call fails
+                    with an ambiguous-target error instead of guessing.
     """
-    is_init, error_msg = check_initialized(connection)
+    connection, is_init, error_msg = check_initialized(connection)
     if not is_init:
         return error_msg
 
@@ -130,13 +156,15 @@ async def get_cluster_info(connection: str = "default") -> str:
 
 
 @mcp.tool()
-async def list_jobs(connection: str = "default") -> str:
+async def list_jobs(connection: Optional[str] = None) -> str:
     """List all current and recent Flink jobs with their status.
 
     Args:
-        connection: Name of the registered Flink connection to use. Defaults to "default".
+        connection: Name of the registered Flink connection to use. If omitted,
+                    resolves to "default" only when it's the sole registered
+                    connection; otherwise fails with an ambiguous-target error.
     """
-    is_init, error_msg = check_initialized(connection)
+    connection, is_init, error_msg = check_initialized(connection)
     if not is_init:
         return error_msg
 
@@ -162,15 +190,17 @@ async def list_jobs(connection: str = "default") -> str:
 
 
 @mcp.tool()
-async def get_job_details(job_id: str, connection: str = "default") -> str:
+async def get_job_details(job_id: str, connection: Optional[str] = None) -> str:
     """Get comprehensive details of a specific Flink job by job ID including configuration,
     vertices, metrics, and execution plan.
 
     Args:
         job_id: Flink job ID
-        connection: Name of the registered Flink connection to use. Defaults to "default".
+        connection: Name of the registered Flink connection to use. If omitted,
+                    resolves to "default" only when it's the sole registered
+                    connection; otherwise fails with an ambiguous-target error.
     """
-    is_init, error_msg = check_initialized(connection)
+    connection, is_init, error_msg = check_initialized(connection)
     if not is_init:
         return error_msg
 
@@ -498,13 +528,15 @@ def _chunk(seq, n):
         
 
 @mcp.tool()
-async def list_taskmanagers(connection: str = "default") -> str:
+async def list_taskmanagers(connection: Optional[str] = None) -> str:
     """List all registered TaskManagers in the Flink cluster with detailed resource information.
 
     Args:
-        connection: Name of the registered Flink connection to use. Defaults to "default".
+        connection: Name of the registered Flink connection to use. If omitted,
+                    resolves to "default" only when it's the sole registered
+                    connection; otherwise fails with an ambiguous-target error.
     """
-    is_init, error_msg = check_initialized(connection)
+    connection, is_init, error_msg = check_initialized(connection)
     if not is_init:
         return error_msg
 
@@ -686,14 +718,16 @@ async def list_taskmanagers(connection: str = "default") -> str:
 
 
 @mcp.tool()
-async def get_job_exceptions(job_id: str, connection: str = "default") -> str:
+async def get_job_exceptions(job_id: str, connection: Optional[str] = None) -> str:
     """Fetch exceptions that occurred in the specified job.
 
     Args:
         job_id: Flink job ID
-        connection: Name of the registered Flink connection to use. Defaults to "default".
+        connection: Name of the registered Flink connection to use. If omitted,
+                    resolves to "default" only when it's the sole registered
+                    connection; otherwise fails with an ambiguous-target error.
     """
-    is_init, error_msg = check_initialized(connection)
+    connection, is_init, error_msg = check_initialized(connection)
     if not is_init:
         return error_msg
 
@@ -772,13 +806,15 @@ async def get_job_exceptions(job_id: str, connection: str = "default") -> str:
 
 
 @mcp.tool()
-async def list_jar_files(connection: str = "default") -> str:
+async def list_jar_files(connection: Optional[str] = None) -> str:
     """List all uploaded JARs in the Flink cluster.
 
     Args:
-        connection: Name of the registered Flink connection to use. Defaults to "default".
+        connection: Name of the registered Flink connection to use. If omitted,
+                    resolves to "default" only when it's the sole registered
+                    connection; otherwise fails with an ambiguous-target error.
     """
-    is_init, error_msg = check_initialized(connection)
+    connection, is_init, error_msg = check_initialized(connection)
     if not is_init:
         return error_msg
 
@@ -800,14 +836,16 @@ async def list_jar_files(connection: str = "default") -> str:
 
 
 @mcp.tool()
-async def get_job_metrics(job_id: str, connection: str = "default") -> str:
+async def get_job_metrics(job_id: str, connection: Optional[str] = None) -> str:
     """Fetch selected useful metrics for a running Flink job; produce a diagnostic summary.
 
     Args:
         job_id: Flink job ID
-        connection: Name of the registered Flink connection to use. Defaults to "default".
+        connection: Name of the registered Flink connection to use. If omitted,
+                    resolves to "default" only when it's the sole registered
+                    connection; otherwise fails with an ambiguous-target error.
     """
-    is_init, error_msg = check_initialized(connection)
+    connection, is_init, error_msg = check_initialized(connection)
     if not is_init:
         return error_msg
 
@@ -977,12 +1015,14 @@ async def get_job_metrics(job_id: str, connection: str = "default") -> str:
 # New 
 
 @mcp.tool()
-async def get_taskmanager_details(taskmanager_id: str, connection: str = "default") -> str:
+async def get_taskmanager_details(taskmanager_id: str, connection: Optional[str] = None) -> str:
     """Get comprehensive details about a specific TaskManager including metrics.
 
     Args:
         taskmanager_id: TaskManager ID (e.g., '172.20.0.3:38373-66c42c')
-        connection: Name of the registered Flink connection to use. Defaults to "default".
+        connection: Name of the registered Flink connection to use. If omitted,
+                    resolves to "default" only when it's the sole registered
+                    connection; otherwise fails with an ambiguous-target error.
 
     Returns detailed information about:
     - Basic info (ID, ports, heartbeat)
@@ -996,7 +1036,7 @@ async def get_taskmanager_details(taskmanager_id: str, connection: str = "defaul
     This is more detailed than list_taskmanagers which shows all TaskManagers.
     Use this when you need to deep-dive into a specific TaskManager.
     """
-    is_init, error_msg = check_initialized(connection)
+    connection, is_init, error_msg = check_initialized(connection)
     if not is_init:
         return error_msg
 
@@ -1169,7 +1209,7 @@ async def get_taskmanager_details(taskmanager_id: str, connection: str = "defaul
 async def get_taskmanager_metrics(
     taskmanager_id: str,
     metric_names: Optional[str] = None,
-    connection: str = "default"
+    connection: Optional[str] = None
 ) -> str:
     """Get specific metrics for a TaskManager.
 
@@ -1177,7 +1217,9 @@ async def get_taskmanager_metrics(
         taskmanager_id: TaskManager ID
         metric_names: Optional comma-separated list of metric names to query.
                      If not provided, returns list of available metrics.
-        connection: Name of the registered Flink connection to use. Defaults to "default".
+        connection: Name of the registered Flink connection to use. If omitted,
+                    resolves to "default" only when it's the sole registered
+                    connection; otherwise fails with an ambiguous-target error.
 
     Common metrics to query:
     - Status.JVM.CPU.Load: CPU usage
@@ -1190,7 +1232,7 @@ async def get_taskmanager_metrics(
     Example:
         metric_names="Status.JVM.CPU.Load,Status.JVM.Memory.Heap.Used"
     """
-    is_init, error_msg = check_initialized(connection)
+    connection, is_init, error_msg = check_initialized(connection)
     if not is_init:
         return error_msg
 
@@ -1286,13 +1328,15 @@ async def get_taskmanager_metrics(
 
 
 @mcp.tool()
-async def get_vertex_backpressure(job_id: str, vertex_id: str, connection: str = "default") -> str:
+async def get_vertex_backpressure(job_id: str, vertex_id: str, connection: Optional[str] = None) -> str:
     """Get backpressure information for a specific operator/vertex.
 
     Args:
         job_id: Job ID
         vertex_id: Vertex/operator ID
-        connection: Name of the registered Flink connection to use. Defaults to "default".
+        connection: Name of the registered Flink connection to use. If omitted,
+                    resolves to "default" only when it's the sole registered
+                    connection; otherwise fails with an ambiguous-target error.
 
     Returns:
     - Overall backpressure status (ok, low, high)
@@ -1307,7 +1351,7 @@ async def get_vertex_backpressure(job_id: str, vertex_id: str, connection: str =
     
     Use this to identify performance bottlenecks in your job.
     """
-    is_init, error_msg = check_initialized(connection)
+    connection, is_init, error_msg = check_initialized(connection)
     if not is_init:
         return error_msg
 
