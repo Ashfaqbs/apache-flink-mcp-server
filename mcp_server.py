@@ -8,7 +8,7 @@ import argparse
 import asyncio
 import functools
 import posixpath
-from urllib.parse import urlsplit, unquote
+from urllib.parse import urlsplit
 from fastmcp import FastMCP
 import httpx
 from typing import Dict, List, Any
@@ -101,46 +101,56 @@ def with_harness(
     return decorator
 
 
-def _is_path_allowed(target: str, allowed_prefixes: List[str]) -> bool:
-    """Check `target` (a path or URI) against a list of allowed prefixes, safely.
+def _canonicalize_allowed_path(value: str) -> Optional[str]:
+    """Parse `value` (a plain path or a scheme://host/path URI) into a canonical
+    string, or None if it contains anything whose meaning could differ between
+    this validator and whatever actually parses it downstream (Flink, a
+    filesystem client, an S3 SDK).
 
-    Does NOT use plain str.startswith - that's bypassable by path traversal
-    (e.g. "/mnt/safe/../../etc/passwd" naively starts with "/mnt/safe/") and by
-    scheme/host confusion (e.g. "/mnt/safe-evil" starts with "/mnt/safe"). Instead:
-    normalizes both target and prefix (resolving "." and ".." segments), compares
-    scheme and host exactly, and requires the normalized path to equal the
-    prefix's path or be a real subpath of it (prefix + "/").
+    Fails closed rather than normalizing ambiguity away: no percent-encoding, no
+    query/fragment, no "." or ".." segment is accepted at all - each of those is
+    exactly the kind of syntax that one parser reads one way and another reads
+    differently, which is what makes a "safe-looking" check bypassable. The
+    returned string is rebuilt purely from the parsed scheme/host/path, so it is
+    always the literal value actually compared - never the original input.
     """
-    if "\\" in target or "\x00" in target:
-        return False
-    try:
-        decoded = unquote(target)
-    except Exception:
-        return False
-    if "\\" in decoded or "\x00" in decoded:
-        return False
+    for ch in ("\\", "\x00", "?", "#", "%"):
+        if ch in value:
+            return None
 
-    t = urlsplit(decoded)
-    if "@" in t.netloc:
-        return False
-    t_path = posixpath.normpath(t.path) if t.path else "/"
+    parts = urlsplit(value)
+    if parts.query or parts.fragment or "@" in parts.netloc:
+        return None
+
+    segments = [seg for seg in parts.path.split("/") if seg not in ("", ".")]
+    if any(seg == ".." for seg in segments):
+        return None
+    norm_path = "/" + "/".join(segments)
+
+    if parts.scheme:
+        return f"{parts.scheme.lower()}://{parts.netloc.lower()}{norm_path}"
+    return norm_path
+
+
+def _is_path_allowed(target: str, allowed_prefixes: List[str]) -> Optional[str]:
+    """Check `target` (a path or URI) against a list of allowed prefixes.
+
+    Returns the canonical string to actually send downstream if `target` is
+    allowed (always use this, never the raw `target`, since the canonical form
+    is the only thing that was validated), or None if it's disallowed or
+    couldn't be parsed unambiguously.
+    """
+    t_canon = _canonicalize_allowed_path(target)
+    if t_canon is None:
+        return None
 
     for prefix in allowed_prefixes:
-        try:
-            p_decoded = unquote(prefix)
-        except Exception:
+        p_canon = _canonicalize_allowed_path(prefix)
+        if p_canon is None:
             continue
-        if "\\" in p_decoded or "\x00" in p_decoded:
-            continue
-        p = urlsplit(p_decoded)
-        if "@" in p.netloc:
-            continue
-        if t.scheme.lower() != p.scheme.lower() or t.netloc.lower() != p.netloc.lower():
-            continue
-        p_path = posixpath.normpath(p.path) if p.path else "/"
-        if t_path == p_path or t_path.startswith(p_path.rstrip("/") + "/"):
-            return True
-    return False
+        if t_canon == p_canon or t_canon.startswith(p_canon.rstrip("/") + "/"):
+            return t_canon
+    return None
 
 
 @with_harness()
@@ -1637,11 +1647,16 @@ async def trigger_savepoint(
         allowed_prefixes = [
             p.strip() for p in os.getenv("FLINK_SAVEPOINT_ALLOWED_PREFIXES", "").split(",") if p.strip()
         ]
-        if allowed_prefixes and not _is_path_allowed(target_directory, allowed_prefixes):
-            return (
-                f"❌ Refused: target_directory '{target_directory}' is not under any prefix in "
-                f"FLINK_SAVEPOINT_ALLOWED_PREFIXES ({', '.join(allowed_prefixes)})."
-            )
+        if allowed_prefixes:
+            canonical = _is_path_allowed(target_directory, allowed_prefixes)
+            if canonical is None:
+                return (
+                    f"❌ Refused: target_directory '{target_directory}' is not under any prefix in "
+                    f"FLINK_SAVEPOINT_ALLOWED_PREFIXES ({', '.join(allowed_prefixes)})."
+                )
+            # Send the canonical, re-parsed form - never the raw input - so what
+            # was validated is exactly what reaches Flink.
+            target_directory = canonical
 
     url = f"{CONNECTIONS[connection]['url']}/jobs/{job_id}/savepoints"
     body: Dict[str, Any] = {"cancel-job": cancel_job}
