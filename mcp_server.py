@@ -7,6 +7,8 @@ import os
 import argparse
 import asyncio
 import functools
+import posixpath
+from urllib.parse import urlsplit, unquote
 from fastmcp import FastMCP
 import httpx
 from typing import Dict, List, Any
@@ -97,6 +99,48 @@ def with_harness(
                     await asyncio.sleep(backoff_s * attempt)
         return wrapped
     return decorator
+
+
+def _is_path_allowed(target: str, allowed_prefixes: List[str]) -> bool:
+    """Check `target` (a path or URI) against a list of allowed prefixes, safely.
+
+    Does NOT use plain str.startswith - that's bypassable by path traversal
+    (e.g. "/mnt/safe/../../etc/passwd" naively starts with "/mnt/safe/") and by
+    scheme/host confusion (e.g. "/mnt/safe-evil" starts with "/mnt/safe"). Instead:
+    normalizes both target and prefix (resolving "." and ".." segments), compares
+    scheme and host exactly, and requires the normalized path to equal the
+    prefix's path or be a real subpath of it (prefix + "/").
+    """
+    if "\\" in target or "\x00" in target:
+        return False
+    try:
+        decoded = unquote(target)
+    except Exception:
+        return False
+    if "\\" in decoded or "\x00" in decoded:
+        return False
+
+    t = urlsplit(decoded)
+    if "@" in t.netloc:
+        return False
+    t_path = posixpath.normpath(t.path) if t.path else "/"
+
+    for prefix in allowed_prefixes:
+        try:
+            p_decoded = unquote(prefix)
+        except Exception:
+            continue
+        if "\\" in p_decoded or "\x00" in p_decoded:
+            continue
+        p = urlsplit(p_decoded)
+        if "@" in p.netloc:
+            continue
+        if t.scheme.lower() != p.scheme.lower() or t.netloc.lower() != p.netloc.lower():
+            continue
+        p_path = posixpath.normpath(p.path) if p.path else "/"
+        if t_path == p_path or t_path.startswith(p_path.rstrip("/") + "/"):
+            return True
+    return False
 
 
 @with_harness()
@@ -1593,7 +1637,7 @@ async def trigger_savepoint(
         allowed_prefixes = [
             p.strip() for p in os.getenv("FLINK_SAVEPOINT_ALLOWED_PREFIXES", "").split(",") if p.strip()
         ]
-        if allowed_prefixes and not any(target_directory.startswith(p) for p in allowed_prefixes):
+        if allowed_prefixes and not _is_path_allowed(target_directory, allowed_prefixes):
             return (
                 f"❌ Refused: target_directory '{target_directory}' is not under any prefix in "
                 f"FLINK_SAVEPOINT_ALLOWED_PREFIXES ({', '.join(allowed_prefixes)})."
