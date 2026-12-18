@@ -1571,7 +1571,14 @@ async def trigger_savepoint(
         job_id: Flink job ID to savepoint
         target_directory: Optional directory to write the savepoint to. If omitted, Flink
                            uses its configured default savepoint directory - the call fails
-                           if neither is set.
+                           if neither is set. SECURITY: this is passed straight through to
+                           Flink's own savepoint API, which writes a full snapshot of job
+                           state there - exactly as risky as calling Flink's REST API
+                           directly. If this tool is exposed to an agent that can be steered
+                           by untrusted input (e.g. job data, exception messages), set
+                           FLINK_SAVEPOINT_ALLOWED_PREFIXES (comma-separated path/URI
+                           prefixes) so requests outside your trusted storage are rejected
+                           before reaching Flink.
         cancel_job: If True, cancel the job once the savepoint completes (a safe stop,
                     unlike cancel_job() which takes no snapshot). Defaults to False.
         connection: Name of the registered Flink connection to use. If omitted,
@@ -1581,6 +1588,16 @@ async def trigger_savepoint(
     connection, is_init, error_msg = check_initialized(connection)
     if not is_init:
         return error_msg
+
+    if target_directory:
+        allowed_prefixes = [
+            p.strip() for p in os.getenv("FLINK_SAVEPOINT_ALLOWED_PREFIXES", "").split(",") if p.strip()
+        ]
+        if allowed_prefixes and not any(target_directory.startswith(p) for p in allowed_prefixes):
+            return (
+                f"❌ Refused: target_directory '{target_directory}' is not under any prefix in "
+                f"FLINK_SAVEPOINT_ALLOWED_PREFIXES ({', '.join(allowed_prefixes)})."
+            )
 
     url = f"{CONNECTIONS[connection]['url']}/jobs/{job_id}/savepoints"
     body: Dict[str, Any] = {"cancel-job": cancel_job}
