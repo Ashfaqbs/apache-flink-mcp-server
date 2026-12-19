@@ -17,9 +17,11 @@ The Apache Flink MCP Server bridges the gap between AI assistants and Apache Fli
 ### 🎯 Core Capabilities
 - **Cluster Monitoring**: Get real-time cluster information including jobs, slots, and TaskManagers
 - **Job Management**: List, monitor, and analyze Flink job details and metrics
+- **Job Lifecycle Control**: Cancel jobs, trigger savepoints, and submit JARs as new jobs
 - **Exception Tracking**: Retrieve and analyze job exceptions for debugging
 - **Resource Management**: Monitor TaskManager resources and JAR file deployments
 - **Metrics Collection**: Access comprehensive job and cluster metrics
+- **Reliability Harness**: Every Flink REST call goes through a shared retry/backoff policy. Reads retry on any transient failure (timeout or dropped connection). State-changing calls (`cancel_job`, `trigger_savepoint`, `run_jar`) only retry a connection failure - never a timeout, since the request may already have reached Flink by then and a retry could duplicate it. HTTP errors from Flink never retry either way
 
 ### 🔧 Available Tools:
 
@@ -32,7 +34,11 @@ The Apache Flink MCP Server bridges the gap between AI assistants and Apache Fli
 7. `get_job_metrics` – Fetch metrics for a job
 8. `list_taskmanagers` – List TaskManagers with resources
 9. `list_jar_files` – List uploaded JAR files
-10. `send mail` – (Send an email notification)
+10. `cancel_job` – Cancel a running job
+11. `trigger_savepoint` – Trigger a savepoint, optionally cancelling the job on completion
+12. `get_savepoint_status` – Poll a triggered savepoint for completion/location
+13. `run_jar` – Submit an uploaded JAR as a new job
+14. `send mail` – (Send an email notification)
 
 ### 🔀 Multiple Flink clusters
 

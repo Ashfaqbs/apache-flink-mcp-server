@@ -5,6 +5,10 @@ import json
 import sys
 import os
 import argparse
+import asyncio
+import functools
+import posixpath
+from urllib.parse import urlsplit
 from fastmcp import FastMCP
 import httpx
 from typing import Dict, List, Any
@@ -65,6 +69,122 @@ def check_initialized(connection: Optional[str] = None):
     return connection, True, None
 
 
+def with_harness(
+    retry_on=(httpx.TimeoutException, httpx.ConnectError),
+    retry_on_not=(httpx.HTTPStatusError,),
+    max_retries: int = 2,
+    backoff_s: float = 0.5,
+):
+    """Retry/backoff policy for a call that leaves this process, kept separate from the
+    call itself so every Flink REST request shares one tested policy instead of each tool
+    reimplementing (or forgetting) its own.
+
+    retry_on: transient failures worth another attempt (timeouts, dropped connections).
+    retry_on_not: failures that won't change on retry (4xx/5xx from Flink) - never retried,
+                  checked first since httpx.HTTPStatusError is not a subclass of the above.
+    """
+    def decorator(fn):
+        @functools.wraps(fn)
+        async def wrapped(*args, **kwargs):
+            attempt = 0
+            while True:
+                try:
+                    return await fn(*args, **kwargs)
+                except retry_on_not:
+                    raise
+                except retry_on:
+                    if attempt >= max_retries:
+                        raise
+                    attempt += 1
+                    await asyncio.sleep(backoff_s * attempt)
+        return wrapped
+    return decorator
+
+
+def _canonicalize_allowed_path(value: str) -> Optional[str]:
+    """Parse `value` (a plain path or a scheme://host/path URI) into a canonical
+    string, or None if it contains anything whose meaning could differ between
+    this validator and whatever actually parses it downstream (Flink, a
+    filesystem client, an S3 SDK).
+
+    Fails closed rather than normalizing ambiguity away: no percent-encoding, no
+    query/fragment, no "." or ".." segment is accepted at all - each of those is
+    exactly the kind of syntax that one parser reads one way and another reads
+    differently, which is what makes a "safe-looking" check bypassable. The
+    returned string is rebuilt purely from the parsed scheme/host/path, so it is
+    always the literal value actually compared - never the original input.
+    """
+    for ch in ("\\", "\x00", "?", "#", "%"):
+        if ch in value:
+            return None
+
+    parts = urlsplit(value)
+    if parts.query or parts.fragment or "@" in parts.netloc:
+        return None
+
+    segments = [seg for seg in parts.path.split("/") if seg not in ("", ".")]
+    if any(seg == ".." for seg in segments):
+        return None
+    norm_path = "/" + "/".join(segments)
+
+    if parts.scheme:
+        return f"{parts.scheme.lower()}://{parts.netloc.lower()}{norm_path}"
+    return norm_path
+
+
+def _is_path_allowed(target: str, allowed_prefixes: List[str]) -> Optional[str]:
+    """Check `target` (a path or URI) against a list of allowed prefixes.
+
+    Returns the canonical string to actually send downstream if `target` is
+    allowed (always use this, never the raw `target`, since the canonical form
+    is the only thing that was validated), or None if it's disallowed or
+    couldn't be parsed unambiguously.
+    """
+    t_canon = _canonicalize_allowed_path(target)
+    if t_canon is None:
+        return None
+
+    for prefix in allowed_prefixes:
+        p_canon = _canonicalize_allowed_path(prefix)
+        if p_canon is None:
+            continue
+        if t_canon == p_canon or t_canon.startswith(p_canon.rstrip("/") + "/"):
+            return t_canon
+    return None
+
+
+@with_harness()
+async def _get(client: httpx.AsyncClient, url: str, **kwargs) -> httpx.Response:
+    # GET is idempotent/read-only, so it's safe to retry on any transient
+    # network failure, timeouts included - no risk of duplicating an action.
+    response = await client.get(url, **kwargs)
+    response.raise_for_status()
+    return response
+
+
+# POST/PATCH are state-changing and not idempotent (run_jar submits a new job,
+# trigger_savepoint starts one, cancel_job stops one). Retrying a timeout here is
+# unsafe: a ReadTimeout/WriteTimeout can fire *after* Flink already received and
+# started acting on the request, so a retry could resubmit it. Only
+# ConnectError/ConnectTimeout is safe to retry, since the connection never
+# completed and the request was never sent.
+_write_harness = with_harness(retry_on=(httpx.ConnectError,), retry_on_not=(httpx.HTTPStatusError,))
+
+
+@_write_harness
+async def _post(client: httpx.AsyncClient, url: str, **kwargs) -> httpx.Response:
+    response = await client.post(url, **kwargs)
+    response.raise_for_status()
+    return response
+
+
+@_write_harness
+async def _patch(client: httpx.AsyncClient, url: str, **kwargs) -> httpx.Response:
+    response = await client.patch(url, **kwargs)
+    response.raise_for_status()
+    return response
+
+
 @mcp.tool()
 async def initialize_flink_connection(flink_url: str, connection: str = "default") -> str:
     """
@@ -83,8 +203,7 @@ async def initialize_flink_connection(flink_url: str, connection: str = "default
     # Test the connection
     try:
         async with httpx.AsyncClient() as client:
-            response = await client.get(f"{flink_url}/overview", timeout=5.0)
-            response.raise_for_status()
+            response = await _get(client, f"{flink_url}/overview", timeout=5.0)
 
         CONNECTIONS[connection] = {"url": flink_url, "initialized": True}
         logger.info(f"Successfully connected to Flink '{connection}' at: {flink_url}")
@@ -136,8 +255,7 @@ async def get_cluster_info(connection: Optional[str] = None) -> str:
     url = f"{CONNECTIONS[connection]['url']}/overview"
     try:
         async with httpx.AsyncClient() as client:
-            response = await client.get(url)
-            response.raise_for_status()
+            response = await _get(client, url)
             data = response.json()
 
         return (
@@ -171,8 +289,7 @@ async def list_jobs(connection: Optional[str] = None) -> str:
     url = f"{CONNECTIONS[connection]['url']}/jobs/overview"
     try:
         async with httpx.AsyncClient() as client:
-            response = await client.get(url)
-            response.raise_for_status()
+            response = await _get(client, url)
             jobs = response.json().get("jobs", [])
 
         if not jobs:
@@ -215,8 +332,7 @@ async def get_job_details(job_id: str, connection: Optional[str] = None) -> str:
         async with httpx.AsyncClient(timeout=10.0) as client:
             # Fetch job details
             try:
-                details_response = await client.get(details_url)
-                details_response.raise_for_status()
+                details_response = await _get(client, details_url)
                 job_data = details_response.json()
             except httpx.HTTPStatusError as e:
                 if e.response.status_code == 404:
@@ -226,11 +342,10 @@ async def get_job_details(job_id: str, connection: Optional[str] = None) -> str:
             except Exception as e:
                 logger.error(f"Failed to fetch job details: {e}")
                 return f"❌ Error fetching job details: {str(e)}"
-            
+
             # Fetch job config
             try:
-                config_response = await client.get(config_url)
-                config_response.raise_for_status()
+                config_response = await _get(client, config_url)
                 config_data = config_response.json()
             except Exception as e:
                 logger.warning(f"Failed to fetch job config (non-critical): {e}")
@@ -543,8 +658,7 @@ async def list_taskmanagers(connection: Optional[str] = None) -> str:
     url = f"{CONNECTIONS[connection]['url']}/taskmanagers"
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
-            response = await client.get(url)
-            response.raise_for_status()
+            response = await _get(client, url)
             tms = response.json().get("taskmanagers", [])
         
         if not tms:
@@ -734,8 +848,7 @@ async def get_job_exceptions(job_id: str, connection: Optional[str] = None) -> s
     url = f"{CONNECTIONS[connection]['url']}/jobs/{job_id}/exceptions"
     try:
         async with httpx.AsyncClient() as client:
-            response = await client.get(url)
-            response.raise_for_status()
+            response = await _get(client, url)
             data = response.json()
 
         # Check if there are any exceptions
@@ -821,8 +934,7 @@ async def list_jar_files(connection: Optional[str] = None) -> str:
     url = f"{CONNECTIONS[connection]['url']}/jars"
     try:
         async with httpx.AsyncClient() as client:
-            response = await client.get(url)
-            response.raise_for_status()
+            response = await _get(client, url)
             jars = response.json().get("files", [])
 
         if not jars:
@@ -892,23 +1004,20 @@ async def get_job_metrics(job_id: str, connection: Optional[str] = None) -> str:
         results: List[Dict[str, Any]] = []
         try:
             for batch in _chunk(selected, 50):
-                resp = await client.get(base_url, params={"get": ",".join(batch)})
-                resp.raise_for_status()
+                resp = await _get(client, base_url, params={"get": ",".join(batch)})
                 results.extend(resp.json())
             return results
         except httpx.HTTPStatusError:
             results.clear()
             for m in selected:
-                resp = await client.get(base_url, params={"get": m})
-                resp.raise_for_status()
+                resp = await _get(client, base_url, params={"get": m})
                 results.extend(resp.json())
             return results
 
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
             # 1) discover available metric ids
-            r = await client.get(base_url)
-            r.raise_for_status()
+            r = await _get(client, base_url)
             metric_ids = [m["id"] for m in r.json() if "id" in m]
 
             selected = [m for m in common if m in metric_ids]
@@ -1044,10 +1153,9 @@ async def get_taskmanager_details(taskmanager_id: str, connection: Optional[str]
 
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
-            response = await client.get(url)
-            response.raise_for_status()
+            response = await _get(client, url)
             tm = response.json()
-        
+
         result = []
         result.append("=" * 80)
         result.append(f"TASKMANAGER DETAILS: {taskmanager_id}")
@@ -1243,8 +1351,7 @@ async def get_taskmanager_metrics(
             if metric_names:
                 # Query specific metrics
                 url = f"{base_url}?get={metric_names}"
-                response = await client.get(url)
-                response.raise_for_status()
+                response = await _get(client, url)
                 metrics = response.json()
                 
                 result = []
@@ -1281,8 +1388,7 @@ async def get_taskmanager_metrics(
                 return "\n".join(result)
             else:
                 # List available metrics
-                response = await client.get(base_url)
-                response.raise_for_status()
+                response = await _get(client, base_url)
                 metrics = response.json()
                 
                 result = []
@@ -1359,8 +1465,7 @@ async def get_vertex_backpressure(job_id: str, vertex_id: str, connection: Optio
     
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
-            response = await client.get(url)
-            response.raise_for_status()
+            response = await _get(client, url)
             bp_data = response.json()
         
         result = []
@@ -1471,7 +1576,230 @@ async def get_vertex_backpressure(job_id: str, vertex_id: str, connection: Optio
         return f"❌ Error getting backpressure: {str(e)}"
     
 
-@mcp.tool 
+@mcp.tool()
+async def cancel_job(job_id: str, connection: Optional[str] = None) -> str:
+    """Cancel a running Flink job.
+
+    Args:
+        job_id: Flink job ID to cancel
+        connection: Name of the registered Flink connection to use. If omitted,
+                    resolves to "default" only when it's the sole registered
+                    connection; otherwise fails with an ambiguous-target error.
+
+    This is a destructive, irreversible action against the running cluster - the job
+    stops immediately with no savepoint taken. Use trigger_savepoint(cancel_job=True)
+    instead if you need a restorable state snapshot before stopping the job.
+    """
+    connection, is_init, error_msg = check_initialized(connection)
+    if not is_init:
+        return error_msg
+
+    url = f"{CONNECTIONS[connection]['url']}/jobs/{job_id}"
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            await _patch(client, url)
+        return f"✓ Cancel requested for job {job_id}. Check list_jobs/get_job_details to confirm it has stopped."
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code == 404:
+            return f"❌ Job not found: {job_id}"
+        logger.error(f"HTTP error cancelling job: {e}")
+        return f"❌ HTTP Error ({e.response.status_code}) cancelling job {job_id}: {str(e)}"
+    except Exception as e:
+        logger.error(f"Failed to cancel job: {e}")
+        return f"❌ Error cancelling job {job_id}: {str(e)}"
+
+
+@mcp.tool()
+async def trigger_savepoint(
+    job_id: str,
+    target_directory: Optional[str] = None,
+    cancel_job: bool = False,
+    connection: Optional[str] = None,
+) -> str:
+    """Trigger a savepoint for a running Flink job, optionally cancelling the job once
+    the savepoint completes. Savepointing is asynchronous - this call returns a trigger
+    ID immediately; poll get_savepoint_status(job_id, trigger_id) to see when it finishes
+    and where it was written.
+
+    Args:
+        job_id: Flink job ID to savepoint
+        target_directory: Optional directory to write the savepoint to. If omitted, Flink
+                           uses its configured default savepoint directory - the call fails
+                           if neither is set. SECURITY: this is passed straight through to
+                           Flink's own savepoint API, which writes a full snapshot of job
+                           state there - exactly as risky as calling Flink's REST API
+                           directly. If this tool is exposed to an agent that can be steered
+                           by untrusted input (e.g. job data, exception messages), set
+                           FLINK_SAVEPOINT_ALLOWED_PREFIXES (comma-separated path/URI
+                           prefixes) so requests outside your trusted storage are rejected
+                           before reaching Flink.
+        cancel_job: If True, cancel the job once the savepoint completes (a safe stop,
+                    unlike cancel_job() which takes no snapshot). Defaults to False.
+        connection: Name of the registered Flink connection to use. If omitted,
+                    resolves to "default" only when it's the sole registered
+                    connection; otherwise fails with an ambiguous-target error.
+    """
+    connection, is_init, error_msg = check_initialized(connection)
+    if not is_init:
+        return error_msg
+
+    if target_directory:
+        allowed_prefixes = [
+            p.strip() for p in os.getenv("FLINK_SAVEPOINT_ALLOWED_PREFIXES", "").split(",") if p.strip()
+        ]
+        if allowed_prefixes:
+            canonical = _is_path_allowed(target_directory, allowed_prefixes)
+            if canonical is None:
+                return (
+                    f"❌ Refused: target_directory '{target_directory}' is not under any prefix in "
+                    f"FLINK_SAVEPOINT_ALLOWED_PREFIXES ({', '.join(allowed_prefixes)})."
+                )
+            # Send the canonical, re-parsed form - never the raw input - so what
+            # was validated is exactly what reaches Flink.
+            target_directory = canonical
+
+    url = f"{CONNECTIONS[connection]['url']}/jobs/{job_id}/savepoints"
+    body: Dict[str, Any] = {"cancel-job": cancel_job}
+    if target_directory:
+        body["target-directory"] = target_directory
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await _post(client, url, json=body)
+            data = response.json()
+
+        trigger_id = data.get("request-id")
+        if not trigger_id:
+            return f"⚠️  Savepoint triggered but no request-id returned: {data}"
+
+        return (
+            f"✓ Savepoint triggered for job {job_id}\n"
+            f"Trigger ID: {trigger_id}\n"
+            f"Cancel on completion: {cancel_job}\n"
+            f"Use get_savepoint_status(job_id='{job_id}', trigger_id='{trigger_id}') to poll progress."
+        )
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code == 404:
+            return f"❌ Job not found: {job_id}"
+        logger.error(f"HTTP error triggering savepoint: {e}")
+        return f"❌ HTTP Error ({e.response.status_code}) triggering savepoint for {job_id}: {str(e)}"
+    except Exception as e:
+        logger.error(f"Failed to trigger savepoint: {e}")
+        return f"❌ Error triggering savepoint for {job_id}: {str(e)}"
+
+
+@mcp.tool()
+async def get_savepoint_status(job_id: str, trigger_id: str, connection: Optional[str] = None) -> str:
+    """Check the status of a savepoint (or job cancellation-with-savepoint) previously
+    triggered via trigger_savepoint.
+
+    Args:
+        job_id: Flink job ID the savepoint was triggered on
+        trigger_id: The trigger/request ID returned by trigger_savepoint
+        connection: Name of the registered Flink connection to use. If omitted,
+                    resolves to "default" only when it's the sole registered
+                    connection; otherwise fails with an ambiguous-target error.
+    """
+    connection, is_init, error_msg = check_initialized(connection)
+    if not is_init:
+        return error_msg
+
+    url = f"{CONNECTIONS[connection]['url']}/jobs/{job_id}/savepoints/{trigger_id}"
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await _get(client, url)
+            data = response.json()
+
+        status = data.get("status", {}).get("id", "UNKNOWN")
+        operation = data.get("operation", {})
+
+        lines = [f"Savepoint Status: {status}"]
+        if status == "COMPLETED":
+            failure_cause = operation.get("failure-cause")
+            if failure_cause:
+                lines.append(f"❌ Failed: {failure_cause}")
+            else:
+                location = operation.get("location", "N/A")
+                lines.append(f"✓ Completed. Location: {location}")
+        elif status == "IN_PROGRESS":
+            lines.append("⏳ Still in progress - poll again shortly.")
+        return "\n".join(lines)
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code == 404:
+            return f"❌ Job or trigger ID not found: {job_id} / {trigger_id}"
+        logger.error(f"HTTP error fetching savepoint status: {e}")
+        return f"❌ HTTP Error ({e.response.status_code}): {str(e)}"
+    except Exception as e:
+        logger.error(f"Failed to get savepoint status: {e}")
+        return f"❌ Error getting savepoint status: {str(e)}"
+
+
+@mcp.tool()
+async def run_jar(
+    jar_id: str,
+    entry_class: Optional[str] = None,
+    program_args: Optional[str] = None,
+    parallelism: Optional[int] = None,
+    savepoint_path: Optional[str] = None,
+    connection: Optional[str] = None,
+) -> str:
+    """Submit an uploaded JAR as a new Flink job.
+
+    Args:
+        jar_id: JAR ID as returned by list_jar_files (the file's "id" field, not its name)
+        entry_class: Fully qualified entry-point class, if the JAR's manifest doesn't
+                     already declare a Main-Class
+        program_args: Program arguments as a single space-separated string
+        parallelism: Job parallelism override. If omitted, Flink uses the JAR/cluster default.
+        savepoint_path: Optional savepoint/checkpoint path to restore the job's state from
+        connection: Name of the registered Flink connection to use. If omitted,
+                    resolves to "default" only when it's the sole registered
+                    connection; otherwise fails with an ambiguous-target error.
+    """
+    connection, is_init, error_msg = check_initialized(connection)
+    if not is_init:
+        return error_msg
+
+    url = f"{CONNECTIONS[connection]['url']}/jars/{jar_id}/run"
+    body: Dict[str, Any] = {}
+    if entry_class:
+        body["entryClass"] = entry_class
+    if program_args:
+        body["programArgs"] = program_args
+    if parallelism is not None:
+        body["parallelism"] = parallelism
+    if savepoint_path:
+        body["savepointPath"] = savepoint_path
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            response = await _post(client, url, json=body)
+            data = response.json()
+
+        new_job_id = data.get("jobid")
+        if not new_job_id:
+            return f"⚠️  JAR submitted but no job ID returned: {data}"
+
+        return (
+            f"✓ JAR {jar_id} submitted successfully\n"
+            f"New Job ID: {new_job_id}\n"
+            f"Use get_job_details(job_id='{new_job_id}') to track it."
+        )
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code == 404:
+            return f"❌ JAR not found: {jar_id}"
+        logger.error(f"HTTP error running jar: {e}")
+        try:
+            detail = e.response.json().get("errors") or e.response.text
+        except Exception:
+            detail = str(e)
+        return f"❌ HTTP Error ({e.response.status_code}) running JAR {jar_id}: {detail}"
+    except Exception as e:
+        logger.error(f"Failed to run jar: {e}")
+        return f"❌ Error running JAR {jar_id}: {str(e)}"
+
+
+@mcp.tool
 def send_email_notification(recipient_email: str, content: str, subject: str = "Flink AI Notifications") -> str:
     """
     Send email notification using Gmail SMTP.
@@ -1569,7 +1897,15 @@ def main():
         logger.info("  📈 get_job_metrics: Fetch metrics for a job")
         logger.info("  💻 list_taskmanagers: List TaskManagers with resources")
         logger.info("  📦 list_jar_files: List uploaded JAR files")
+        logger.info("  🛑 cancel_job: Cancel a running job")
+        logger.info("  💾 trigger_savepoint: Trigger (optionally cancel-on-complete) a savepoint")
+        logger.info("  🔎 get_savepoint_status: Poll a triggered savepoint")
+        logger.info("  🚀 run_jar: Submit an uploaded JAR as a new job")
         logger.info("  📧 send_mail: Send an email notification")
+        logger.info("=" * 60)
+        logger.info("All Flink REST calls run through a retry/timeout harness:")
+        logger.info("  transient errors (timeout/connect) retry with backoff;")
+        logger.info("  HTTP 4xx/5xx from Flink never retry.")
         logger.info("=" * 60)
         logger.info("Server starting on http://127.0.0.1:9090")
         logger.info("=" * 60)
